@@ -2,7 +2,12 @@
 
 // 전역 변수 및 설정
 const AppConfig = {
-    DATA_URL: 'https://raw.githubusercontent.com/soonpark2/project2/main/재배동향DB.csv',
+    // 사이트(github.io)와 같은 곳에서 불러옴: raw.githubusercontent.com은 회사망 보안검사로 지연·끊김이 생길 수 있음
+    DATA_URL: '재배동향DB.csv',
+    MAP_URL: '전국_시도_경계.svg',
+    LEGACY_CACHE_KEY: 'data_https://raw.githubusercontent.com/soonpark2/project2/main/재배동향DB.csv',
+    FETCH_TIMEOUT: 15 * 1000, // 요청 1회 최대 대기 시간 (15초)
+    FETCH_RETRIES: 2,         // 실패 시 다시 시도하는 횟수
     CACHE_DURATION: 5 * 60 * 1000, // 5분
     ANIMATION_DURATION: 300,
     CHART_COLORS: {
@@ -169,8 +174,12 @@ async function initializeApp() {
         
         showLoadingOverlay(false);
     } catch (error) {
-        showLoadingOverlay(false);
-        showToast('error', '데이터를 불러오는 중 오류가 발생했습니다.');
+        if (error.isDataLoadError) {
+            showLoadError(error); // 로딩 화면을 끝없이 띄우는 대신 안내 + 다시 시도 버튼
+        } else {
+            showLoadingOverlay(false);
+            showToast('error', '데이터를 불러오는 중 오류가 발생했습니다.');
+        }
     }
 }
 
@@ -199,33 +208,59 @@ async function renderAllSections() {
 
 // ========== 데이터 관리 ==========
 
+// 시간 제한과 재시도가 있는 fetch: 응답이 멈춰도 로딩 화면이 끝없이 돌지 않도록 함
+async function fetchWithRetry(url, timeout = AppConfig.FETCH_TIMEOUT, retries = AppConfig.FETCH_RETRIES) {
+    let lastError;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeout);
+        try {
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+            }
+            return await response.text();
+        } catch (error) {
+            lastError = error.name === 'AbortError'
+                ? new Error(`${timeout / 1000}초 안에 응답 없음`)
+                : error;
+            console.warn(`불러오기 실패 (${attempt + 1}/${retries + 1}회): ${url}`, lastError.message);
+            if (attempt < retries) {
+                await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+            }
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+    throw lastError;
+}
+
 // 데이터 로드
 async function loadData() {
     try {
-        
+        // 예전 주소(raw.githubusercontent.com)로 저장된 캐시 정리
+        try { localStorage.removeItem(AppConfig.LEGACY_CACHE_KEY); } catch (e) {}
+
         // 캐시 확인
         const cacheKey = `data_${AppConfig.DATA_URL}`;
         const cachedData = getCachedData(cacheKey);
-        
+
         if (cachedData) {
             appState.setRawData(cachedData);
             return;
         }
 
-        const response = await fetch(AppConfig.DATA_URL);
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-        }
-        
-        const csvText = await response.text();
+        const csvText = await fetchWithRetry(AppConfig.DATA_URL);
         const rawData = parseCSV(csvText);
-        
+
         // 캐시에 저장
         setCachedData(cacheKey, rawData);
-        
+
         appState.setRawData(rawData);
     } catch (error) {
-        throw new Error(`데이터 로드 실패: ${error.message}`);
+        const loadError = new Error(`데이터 로드 실패: ${error.message}`);
+        loadError.isDataLoadError = true;
+        throw loadError;
     }
 }
 
@@ -1146,6 +1181,26 @@ function showLoadingOverlay(show) {
     if (overlay) {
         overlay.classList.toggle('active', show);
     }
+}
+
+// 데이터 로드 실패 안내: 로딩 화면 자리에 메시지와 다시 시도 버튼 표시
+function showLoadError(error) {
+    console.error(error);
+    const overlay = document.getElementById('loadingOverlay');
+    const box = overlay ? overlay.querySelector('.loading-spinner') : null;
+    if (!box) {
+        showLoadingOverlay(false);
+        showToast('error', '데이터를 불러오는 중 오류가 발생했습니다.');
+        return;
+    }
+    box.innerHTML = `
+        <i class="fas fa-exclamation-triangle" style="font-size: 2.5rem; color: #f59e0b; margin-bottom: 1rem;"></i>
+        <p style="margin-bottom: 0.5rem; font-weight: 600;">데이터를 불러오지 못했습니다.</p>
+        <p style="margin-bottom: 1.25rem; color: #6b7280; font-size: 0.875rem;">네트워크가 불안정할 수 있습니다. 잠시 후 다시 시도해 주세요.</p>
+        <button type="button" class="btn-primary" id="loadRetryBtn"><i class="fas fa-redo"></i> 다시 시도</button>
+    `;
+    document.getElementById('loadRetryBtn').addEventListener('click', () => location.reload());
+    overlay.classList.add('active');
 }
 
 // 토스트 알림 표시
@@ -9045,13 +9100,8 @@ class CropRankingAnalysis {
 
         try {
             console.log('SVG 지도 로드 시작...');
-            const response = await fetch('https://raw.githubusercontent.com/soonpark2/project2/main/전국_시도_경계.svg');
-
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-            }
-
-            const svgText = await response.text();
+            // 사이트와 같은 곳에서, 시간 제한·재시도를 두고 불러옴
+            const svgText = await fetchWithRetry(AppConfig.MAP_URL);
 
             if (!svgText || svgText.trim() === '') {
                 throw new Error('SVG 파일이 비어있습니다');
